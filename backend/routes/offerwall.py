@@ -141,6 +141,7 @@ async def adgate_postback(request: Request):
     """AdGate VC Wall S2S callback. Configure this URL in AdGate dashboard:
        https://drt-vara-ios-app.onrender.com/api/offerwall/postback/adgate?user_id={user_id}&points={points}&payout={payout}&tx={transaction_id}&status={status}
     """
+    return PlainTextResponse("Offerwall temporarily disabled", status_code=503)
     params = dict(request.query_params)
     await db.offerwall_postback_logs.insert_one({
         "provider": "adgate",
@@ -186,7 +187,8 @@ async def adgate_postback(request: Request):
 async def cpx_postback(request: Request):
     """CPX Research S2S callback with MD5 hash verification. Configure this URL in CPX:
        https://drt-vara-ios-app.onrender.com/api/offerwall/postback/cpx?status={status}&trans_id={trans_id}&user_id={user_id}&amount_local={amount_local}&amount_usd={amount_usd}&hash={hash}
-    """
+    """    
+    return PlainTextResponse("Offerwall temporarily disabled", status_code=503)
     params = dict(request.query_params)
     await db.offerwall_postback_logs.insert_one({
         "provider": "cpx",
@@ -194,7 +196,7 @@ async def cpx_postback(request: Request):
         "query": params,
         "remote_ip": request.client.host if request.client else None,
     })
-
+    return PlainTextResponse("Offerwall temporarily disabled", status_code=503)
     user_id = params.get("user_id")
     transaction_id = params.get("trans_id") or params.get("transaction_id")
     status = (params.get("status") or "").lower()
