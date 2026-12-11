@@ -14,6 +14,11 @@ import { useAuth } from '../contexts/AuthContext';
 import { withdrawalAPI } from '../services/api';
 import AdBanner from '../components/AdBanner';
 
+import * as Crypto from 'expo-crypto';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
+let withdrawalInProgress = false;
+
 const WithdrawalScreen = () => {
   const [amount, setAmount] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('gcash');
@@ -28,51 +33,147 @@ const WithdrawalScreen = () => {
   ];
 
   const handleWithdraw = async () => {
-    const withdrawAmount = parseFloat(amount);
+    if (withdrawalInProgress) return;
 
-    if (!withdrawAmount || withdrawAmount <= 0) {
-      Alert.alert('Error', 'Please enter a valid amount');
+    const owner = user?._id;
+
+    if (!owner) {
+      Alert.alert('Error', 'Please sign in again.');
       return;
     }
 
-    if (withdrawAmount > (user?.earnings || 0)) {
-      Alert.alert('Error', 'Insufficient balance');
+    const withdrawAmount = Number(amount);
+    const details = accountDetails.trim();
+
+    if (
+      !Number.isFinite(withdrawAmount) ||
+      withdrawAmount <= 0 ||
+      Number(withdrawAmount.toFixed(2)) !== withdrawAmount
+    ) {
+      Alert.alert('Error', 'Enter a valid withdrawal amount.');
       return;
     }
 
-    if (!accountDetails.trim()) {
-      Alert.alert('Error', 'Please enter your account details');
+    if (!details) {
+      Alert.alert('Error', 'Please enter your account details.');
       return;
     }
 
-    Alert.alert(
-      'Confirm Cash Out',
-      `Cash out $${withdrawAmount.toFixed(2)} via ${paymentMethod.toUpperCase()}?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Confirm',
-          onPress: async () => {
-            setLoading(true);
-            try {
-              const response = await withdrawalAPI.requestWithdrawal(
-                withdrawAmount,
-                paymentMethod,
-                accountDetails
-              );
-              Alert.alert('Success!', response.message);
-              setAmount('');
-              setAccountDetails('');
-              await refreshUser();
-            } catch (error) {
-              Alert.alert('Error', error.response?.data?.detail || 'Withdrawal failed');
-            } finally {
-              setLoading(false);
-            }
+    const storageKey = `samsonPendingWithdrawal:${owner}`;
+
+    withdrawalInProgress = true;
+    setLoading(true);
+
+    const release = () => {
+      withdrawalInProgress = false;
+      setLoading(false);
+    };
+
+    try {
+      const saved = await AsyncStorage.getItem(storageKey);
+      const pending = saved ? JSON.parse(saved) : null;
+
+      if (pending && (
+        pending.amount !== withdrawAmount ||
+        pending.method !== paymentMethod
+      )) {
+        Alert.alert(
+          'Unfinished Withdrawal',
+          `Retry your original $${pending.amount} withdrawal using ${pending.method}.`
+        );
+        release();
+        return;
+      }
+
+      if (!pending && withdrawAmount > (user?.earnings || 0)) {
+        Alert.alert('Error', 'Insufficient balance.');
+        release();
+        return;
+      }
+
+      let confirmed = false;
+
+      Alert.alert(
+        pending ? 'Retry Withdrawal' : 'Confirm Cash Out',
+        pending
+          ? 'Use the original payment account details. Your existing request ID will be reused.'
+          : `Cash out $${withdrawAmount.toFixed(2)} via ${paymentMethod.toUpperCase()}?`,
+        [
+          {
+            text: 'Cancel',
+            style: 'cancel',
+            onPress: release
           },
-        },
-      ]
-    );
+          {
+            text: 'Confirm',
+            onPress: async () => {
+              if (confirmed) return;
+              confirmed = true;
+
+              try {
+                const request = pending || {
+                  id: Crypto.randomUUID(),
+                  amount: withdrawAmount,
+                  method: paymentMethod
+                };
+
+                await AsyncStorage.setItem(
+                  storageKey,
+                  JSON.stringify(request)
+                );
+
+                const response =
+                  await withdrawalAPI.requestWithdrawal(
+                    withdrawAmount,
+                    paymentMethod,
+                    details,
+                    request.id, owner
+                  );
+
+                if (!response?.success) {
+                  throw new Error('Withdrawal not confirmed');
+                }
+
+                try {
+                  await AsyncStorage.removeItem(storageKey);
+                } catch {
+                  Alert.alert(
+                    'Request Received',
+                    'Local confirmation could not be cleared. Check withdrawal history before continuing.'
+                  );
+                  return;
+                }
+
+                Alert.alert('Request Received', response.message);
+                setAmount('');
+                setAccountDetails('');
+
+                try {
+                  await refreshUser();
+                } catch {
+                  // A refresh failure does not undo a withdrawal.
+                }
+
+              } catch {
+                Alert.alert(
+                  'Withdrawal Not Confirmed',
+                  'Check your withdrawal history or retry using the original amount, method and account details. Your request ID has been retained if saved.'
+                );
+              } finally {
+                release();
+              }
+            }
+          }
+        ],
+        { cancelable: false }
+      );
+    } catch {
+      Alert.alert(
+        'Error',
+        'Unable to verify saved withdrawal information.'
+      );
+      release();
+    }
   };
 
   return (

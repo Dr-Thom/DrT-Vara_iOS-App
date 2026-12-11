@@ -78,62 +78,94 @@ async def _credit_user_offerwall(
     status: str,
     raw_params: dict,
 ) -> str:
-    """Atomic + idempotent crediting. Returns 'ok' / 'duplicate' / 'failed'."""
-    # Convert user_id to ObjectId
-    try:
-        user_obj_id = ObjectId(user_id_str)
-    except Exception:
-        logger.warning(f"[offerwall:{provider}] invalid user_id: {user_id_str}")
+    """Credit a reward atomically."""
+    import math
+    from pymongo.errors import DuplicateKeyError
+    from pymongo.write_concern import WriteConcern
+
+    if provider not in ("adgate", "cpx"):
         return "failed"
 
-    # Idempotency check (using compound unique index in real life)
-    existing = await db.offerwall_transactions.find_one({
-        "provider": provider,
-        "provider_trans_id": provider_trans_id,
-    })
-    if existing:
-        return "duplicate"
+    if not provider_trans_id:
+        return "failed"
 
-    # Calculate delta
-    if status in ("1", "completed", "success", "approved"):
-        delta = abs(points_to_credit)
-        tx_status = "completed"
-    elif status in ("2", "reversed", "chargeback", "refunded"):
-        delta = -abs(points_to_credit)
-        tx_status = "reversed"
-    else:
-        logger.info(f"[offerwall:{provider}] ignoring status={status}")
+    if status not in ("1", "completed", "success", "approved"):
         return "ignored"
 
-    # Update user balance
-    result = await db.users.update_one(
-        {"_id": user_obj_id},
-        {
-            "$inc": {
-                "earnings": delta,
-                "total_earned": delta if delta > 0 else 0,
-                "offerwall_earnings": delta,
-            },
-        },
-    )
-    if result.matched_count == 0:
-        logger.warning(f"[offerwall:{provider}] user not found: {user_id_str}")
+    try:
+        user_obj_id = ObjectId(user_id_str)
+        delta = round(float(points_to_credit), 4)
+        payout = float(payout_usd)
+    except Exception:
         return "failed"
 
-    # Record transaction
-    await db.offerwall_transactions.insert_one({
-        "user_id": user_id_str,
+    if not math.isfinite(delta) or delta <= 0:
+        return "failed"
+
+    if not math.isfinite(payout) or payout < 0:
+        return "failed"
+
+    key = {
         "provider": provider,
         "provider_trans_id": provider_trans_id,
-        "status": tx_status,
-        "amount_usd": delta,
-        "payout_usd": payout_usd,
-        "raw_params": raw_params,
-        "created_at": datetime.now(timezone.utc),
-    })
+    }
 
-    logger.info(f"[offerwall:{provider}] credited ${delta} to user {user_id_str} (tx={provider_trans_id})")
-    return "ok"
+    def duplicate_result(existing):
+        if (
+            existing.get("user_id") == user_id_str
+            and existing.get("amount_usd") == delta
+            and existing.get("status") == "completed"
+        ):
+            return "duplicate"
+        return "failed"
+
+    async def apply_reward(session):
+        existing = await db.offerwall_transactions.find_one(
+            key, session=session
+        )
+
+        if existing:
+            return duplicate_result(existing)
+
+        result = await db.users.update_one(
+            {"_id": user_obj_id},
+            {"$inc": {
+                "earnings": delta,
+                "total_earned": delta,
+                "offerwall_earnings": delta,
+            }},
+            session=session,
+        )
+
+        if result.matched_count != 1:
+            return "failed"
+
+        await db.offerwall_transactions.insert_one(
+            {
+                **key,
+                "user_id": user_id_str,
+                "status": "completed",
+                "amount_usd": delta,
+                "payout_usd": payout,
+                "raw_params": {},
+                "created_at": datetime.now(timezone.utc),
+            },
+            session=session,
+        )
+
+        return "ok"
+
+    try:
+        async with await client.start_session() as session:
+            return await session.with_transaction(
+                apply_reward,
+                write_concern=WriteConcern("majority"),
+            )
+    except DuplicateKeyError:
+        existing = await db.offerwall_transactions.find_one(key)
+        if existing:
+            return duplicate_result(existing)
+        raise
 
 
 @router.get("/postback/adgate", response_class=PlainTextResponse)

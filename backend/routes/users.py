@@ -58,10 +58,50 @@ async def register_push_token(
     if payload.timezone:
         update_fields["timezone"] = payload.timezone
 
-    await db.users.update_one(
-        {"_id": ObjectId(current_user["_id"])},
-        {"$set": update_fields},
-    )
+    from pymongo.write_concern import WriteConcern
+    from pymongo.errors import DuplicateKeyError
+
+    owner = ObjectId(current_user["_id"])
+
+    async def transfer_push_ownership(session):
+        await db.users.update_many(
+            {
+                "_id": {"$ne": owner},
+                "push_token": payload.push_token
+            },
+            {
+                "$unset": {
+                    "push_token": "",
+                    "push_token_platform": "",
+                    "push_token_updated_at": ""
+                }
+            },
+            session=session
+        )
+
+        result = await db.users.update_one(
+            {"_id": owner},
+            {"$set": update_fields},
+            session=session
+        )
+
+        if result.matched_count != 1:
+            raise HTTPException(
+                status_code=404,
+                detail="User not found"
+            )
+
+    try:
+        async with await client.start_session() as session:
+            await session.with_transaction(
+                transfer_push_ownership,
+                write_concern=WriteConcern("majority")
+            )
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=409,
+            detail="Notification registration conflict. Retry."
+        )
     logger.info(f"Push token registered for {current_user.get('email')} ({payload.platform})")
     return {"success": True}
 

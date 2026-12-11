@@ -1,7 +1,57 @@
+
+import {
+  sessionGeneration,
+  beginSessionChange,
+  finishSessionChange,
+  isCurrentSession,
+  isSessionChanging,
+  assertCurrentSession,
+  runSessionStorage
+} from '../services/sessionGuard';
+
 import React, { createContext, useState, useContext, useEffect } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { authAPI } from '../services/api';
 import { registerForPushNotifications, unregisterPushNotifications } from '../services/notifications';
+
+let credentialRecoveryPending = false;
+const RECOVERY_KEY = 'samsonCredentialRecovery';
+
+function beginRecoverableSessionChange() {
+  if (isSessionChanging() && !credentialRecoveryPending) {
+    throw new Error('Authentication change in progress');
+  }
+  credentialRecoveryPending = false;
+  return beginSessionChange();
+}
+
+async function clearSessionCredentials(epoch) {
+  try {
+    await runSessionStorage(epoch, async () => {
+      try {
+        await AsyncStorage.setItem(RECOVERY_KEY, '1');
+      } catch {
+        // Still attempt credential removal.
+      }
+
+      await AsyncStorage.multiRemove([
+        'accessToken', 'refreshToken', 'user'
+      ]);
+
+      await AsyncStorage.removeItem(RECOVERY_KEY);
+    }, true);
+
+    credentialRecoveryPending = false;
+
+  } catch {
+    if (isCurrentSession(epoch)) {
+      credentialRecoveryPending = true;
+    }
+    throw new Error(
+      'Credential cleanup failed. Please retry signing in.'
+    );
+  }
+}
 
 const AuthContext = createContext({});
 
@@ -14,53 +64,160 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   const checkAuth = async () => {
+    let epoch = sessionGeneration();
+
+    if (isSessionChanging()) return;
+
     try {
-      const token = await AsyncStorage.getItem('accessToken');
-      if (token) {
-        const userData = await authAPI.getMe();
-        setUser(userData);
-        // Refresh push token registration on app open
-        registerForPushNotifications().catch(() => {});
+      let state;
+
+      try {
+        state = await runSessionStorage(epoch, async () => {
+          const pending = await AsyncStorage.getItem(RECOVERY_KEY);
+          return {
+            pending,
+            token: pending ? null :
+              await AsyncStorage.getItem('accessToken')
+          };
+        });
+      } catch (error) {
+        if (isCurrentSession(epoch) && !isSessionChanging()) {
+          epoch = beginRecoverableSessionChange();
+          credentialRecoveryPending = true;
+          setUser(null);
+        }
+        throw error;
       }
+
+      assertCurrentSession(epoch);
+
+      if (state.pending) {
+        epoch = beginRecoverableSessionChange();
+        setUser(null);
+        await clearSessionCredentials(epoch);
+        finishSessionChange(epoch);
+        return;
+      }
+
+      const token = state.token;
+
+      assertCurrentSession(epoch);
+
+      if (!token) {
+        setUser(null);
+        return;
+      }
+
+      const userData = await authAPI.getMe();
+
+      assertCurrentSession(epoch);
+      setUser(userData);
+      registerForPushNotifications(epoch).catch(() => {});
+
     } catch (error) {
-      console.error('Auth check failed:', error);
-      setUser(null);
+      if (
+        isCurrentSession(epoch) &&
+        !isSessionChanging()
+      ) {
+        console.warn('Authentication check failed');
+        setUser(null);
+      }
     } finally {
-      setLoading(false);
+      if (isCurrentSession(epoch)) {
+        setLoading(false);
+      }
+    }
+  };
+
+  const changeAuthentication = async (operation) => {
+    const epoch = beginRecoverableSessionChange();
+
+    setUser(null);
+
+    const clearCredentials = () =>
+      clearSessionCredentials(epoch);
+
+    try {
+      await clearCredentials();
+
+      const data = await operation(epoch);
+
+      assertCurrentSession(epoch, true);
+
+      finishSessionChange(epoch);
+      setUser(data);
+
+      Promise.resolve().then(() => {
+        if (isCurrentSession(epoch) && !isSessionChanging()) {
+          return registerForPushNotifications(epoch);
+        }
+      }).catch(() => {});
+
+      return data;
+
+    } catch (error) {
+      if (isCurrentSession(epoch)) {
+        await clearCredentials();
+        finishSessionChange(epoch);
+        setUser(null);
+      }
+
+      throw error;
+
+    } finally {
+      if (isCurrentSession(epoch)) {
+        setLoading(false);
+      }
     }
   };
 
   const login = async (email, password) => {
-    // Use fetch-based safe login to avoid axios/Hermes native crashes on Android
     const { safeLogin } = require('../services/safeAuth');
-    const data = await safeLogin(email, password);
-    setUser(data);
-    // Fire-and-forget push registration after successful auth
-    registerForPushNotifications().catch(() => {});
-    return data;
+
+    return changeAuthentication(
+      epoch => safeLogin(email, password, epoch)
+    );
   };
 
   const register = async (email, password, name, referralCode) => {
     const { safeRegister } = require('../services/safeAuth');
-    const data = await safeRegister(email, password, name, referralCode);
-    setUser(data);
-    registerForPushNotifications().catch(() => {});
-    return data;
+
+    return changeAuthentication(
+      epoch => safeRegister(
+        email, password, name, referralCode, epoch
+      )
+    );
   };
 
   const logout = async () => {
-    try {
-      await unregisterPushNotifications();
-    } catch (e) {
-      // non-fatal
-    }
-    try {
-      await authAPI.logout();
-    } catch (error) {
-      console.error('Logout error:', error);
-    }
+    const epoch = beginRecoverableSessionChange();
+
+    // Logout session protected
     setUser(null);
-    await AsyncStorage.multiRemove(['accessToken', 'refreshToken', 'user']);
+
+    try {
+      try {
+        await unregisterPushNotifications(epoch);
+      } catch {
+        // Remote notification cleanup is best-effort.
+      }
+
+      try {
+        await authAPI.logout(epoch);
+      } catch {
+        console.warn('Remote logout failed');
+      }
+
+      await clearSessionCredentials(epoch);
+
+      assertCurrentSession(epoch, true);
+      finishSessionChange(epoch);
+
+    } finally {
+      if (isCurrentSession(epoch)) {
+        setLoading(false);
+      }
+    }
   };
 
   const refreshUser = async () => {

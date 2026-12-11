@@ -1,3 +1,4 @@
+import { assertCurrentSession } from './sessionGuard';
 /**
  * Push notification registration + handlers.
  *
@@ -64,7 +65,8 @@ function deviceTimezone() {
  * Safe to call multiple times — only re-sends if the token changed.
  * Returns the Expo push token string, or null on failure (silent — never throws).
  */
-export async function registerForPushNotifications() {
+export async function registerForPushNotifications(epoch) {
+  assertCurrentSession(epoch);
   try {
     if (!Device.isDevice) {
       console.log('[push] Skipped — not a physical device');
@@ -93,14 +95,13 @@ export async function registerForPushNotifications() {
     if (!token) return null;
 
     // Only re-send if changed
-    const cached = await AsyncStorage.getItem(STORED_TOKEN_KEY);
-    if (cached === token) {
-      return token;
-    }
+    // Register token for the current account.
 
     try {
-      await usersAPI.registerPushToken(token, Platform.OS, deviceTimezone());
-      await AsyncStorage.setItem(STORED_TOKEN_KEY, token);
+      assertCurrentSession(epoch);
+    await usersAPI.registerPushToken(token, Platform.OS, deviceTimezone(), epoch);
+    assertCurrentSession(epoch);
+      // Do not cache tokens independently of account.
       console.log('[push] Token registered with backend');
     } catch (e) {
       console.warn('[push] Backend register failed:', e?.message);
@@ -117,9 +118,9 @@ export async function registerForPushNotifications() {
 /**
  * Tell backend to forget the token (called on logout).
  */
-export async function unregisterPushNotifications() {
+export async function unregisterPushNotifications(epoch) {
   try {
-    await usersAPI.unregisterPushToken();
+    await usersAPI.unregisterPushToken(epoch);
   } catch (e) {
     // ignore — user is logging out anyway
   }

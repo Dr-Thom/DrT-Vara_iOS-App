@@ -1,3 +1,28 @@
+
+import {
+  assertCurrentSession,
+  runSessionStorage
+} from './sessionGuard';
+
+async function storeGuardedSession(data, epoch) {
+  return runSessionStorage(epoch, async () => {
+    const entries = [
+      ['accessToken', data.access_token],
+      ['user', JSON.stringify(data)]
+    ];
+
+    if (data.refresh_token) {
+      entries.push([
+        'refreshToken', data.refresh_token
+      ]);
+    } else {
+      await AsyncStorage.removeItem('refreshToken');
+    }
+
+    assertCurrentSession(epoch, true);
+    await AsyncStorage.multiSet(entries);
+  }, true);
+}
 /**
  * Defensive login helper — uses native fetch (no axios), wraps everything in
  * try/catch to prevent native crashes. Surfaces errors as plain strings so
@@ -14,7 +39,9 @@ async function safeJSON(response) {
   }
 }
 
-export async function safeLogin(email, password) {
+export async function safeLogin(email, password, epoch) {
+  assertCurrentSession(epoch, true);
+
   const url = `${API_CONFIG.BACKEND_URL}/api/auth/login`;
   let response;
   try {
@@ -40,22 +67,15 @@ export async function safeLogin(email, password) {
     throw new Error('Server response missing access_token');
   }
 
-  try {
-    await AsyncStorage.setItem('accessToken', data.access_token);
-    if (data.refresh_token) {
-      await AsyncStorage.setItem('refreshToken', data.refresh_token);
-    }
-    await AsyncStorage.setItem('user', JSON.stringify(data));
-  } catch (e) {
-    // Storage failure is non-fatal for this session
-    // eslint-disable-next-line no-console
-    console.warn('AsyncStorage set failed:', e?.message);
-  }
+  await storeGuardedSession(data, epoch);
+  assertCurrentSession(epoch, true);
 
   return data;
 }
 
-export async function safeRegister(email, password, name, referralCode) {
+export async function safeRegister(email, password, name, referralCode, epoch) {
+  assertCurrentSession(epoch, true);
+
   const url = `${API_CONFIG.BACKEND_URL}/api/auth/register`;
   const payload = { email, password, name };
   if (referralCode && referralCode.trim()) {
@@ -79,10 +99,7 @@ export async function safeRegister(email, password, name, referralCode) {
   if (!data || !data.access_token) {
     throw new Error('Server response missing access_token');
   }
-  try {
-    await AsyncStorage.setItem('accessToken', data.access_token);
-    if (data.refresh_token) await AsyncStorage.setItem('refreshToken', data.refresh_token);
-    await AsyncStorage.setItem('user', JSON.stringify(data));
-  } catch { /* non-fatal */ }
+  await storeGuardedSession(data, epoch);
+  assertCurrentSession(epoch, true);
   return data;
 }
